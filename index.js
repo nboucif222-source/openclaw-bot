@@ -7,10 +7,16 @@ const app = express();
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = process.env.PORT || 3000;
-const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
-const ALLOWED_CHAT_ID = process.env.TELEGRAM_CHAT_ID; // اختياري: لحصر البوت بحسابك فقط
+const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_TOKEN;
+const ALLOWED_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 
-// 1. قراءة ملف skills.md من جذر المستودع
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
+const SUPABASE_KEY =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_KEY ||
+  process.env.SUPABASE_ANON_KEY;
+
+// 1. قراءة ملف skills.md
 let skillsContent = '';
 try {
   const skillPath = path.join(__dirname, 'skills.md');
@@ -25,14 +31,39 @@ const SYSTEM_PROMPT = `
 أنت OpenClaw، الوكيل المشرف الذكي (Supervisor AI).
 أسلوبك: عملي، دقيق، ومباشر باللغة العربية.
 ${skillsContent}
+
+## قاعدة حفظ واسترجاع البيانات في Supabase (مهم جداً):
+إذا طلب المستخدم حفظ، تسجيل، إضافة، أو البحث/الاستعلام عن سجلات (طلبات، منتجات، حملات، مصاريف، ملاحظات):
+أرجع كائن JSON فقط بدون أي نص قبله أو بعده بهذا الشكل:
+{
+  "db_action": {
+    "action": "create",
+    "project_name": "اسم المشروع أو المتجر",
+    "record_type": "order",
+    "data": {
+      "customer_name": "",
+      "phone": "",
+      "wilaya": "",
+      "product_name": "",
+      "quantity": 1,
+      "price": 0,
+      "status": "pending",
+      "notes": ""
+    },
+    "reply_summary": "رسالة تأكيد أو ملخص مختصر للمستخدم"
+  }
+}
+ملاحظة:
+- إذا كان الطلب استعلاماً أو بحثاً أو عرض آخر السجلات، اجعل "action": "read".
+- أما إذا كان سؤالاً عادياً أو تحليلاً أو كتابة إعلان، فأجب نصياً بشكل طبيعي.
 `.trim();
 
-// 2. قائمة مزودي الذكاء الاصطناعي المجانيين (Primary -> Fallbacks)
+// 2. قائمة مزودي الذكاء الاصطناعي المجانيين
 const LLM_PROVIDERS = [
   {
     name: 'Google Gemini',
     url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    key: process.env.GOOGLE_API_KEY,
+    key: process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY,
     model: 'gemini-2.5-flash'
   },
   {
@@ -49,7 +80,7 @@ const LLM_PROVIDERS = [
   }
 ];
 
-// 3. محرك التفكير مع التبديل التلقائي عند الفشل
+// 3. محرك التفكير مع التبديل التلقائي
 async function askSupervisor(userMessage) {
   const errors = [];
 
@@ -72,7 +103,7 @@ async function askSupervisor(userMessage) {
             { role: 'system', content: SYSTEM_PROMPT },
             { role: 'user', content: userMessage }
           ],
-          temperature: 0.3,
+          temperature: 0.2,
           max_tokens: 1024
         }),
         signal: controller.signal
@@ -93,7 +124,6 @@ async function askSupervisor(userMessage) {
       }
     } catch (error) {
       clearTimeout(timeout);
-      console.error(`[${provider.name}] failed:`, error.message);
       errors.push(`${provider.name}: ${error.message}`);
     }
   }
@@ -101,7 +131,89 @@ async function askSupervisor(userMessage) {
   throw new Error(`فشلت جميع النماذج: ${errors.join(' | ')}`);
 }
 
-// 4. دالة إرسال الرد إلى تيليغرام
+// 4. تنفيذ العملية مباشرة على جدول project_records في Supabase
+async function executeSupabaseAction(dbAction) {
+  if (!SUPABASE_URL || !SUPABASE_KEY) {
+    throw new Error('متغيرات SUPABASE_URL أو مفتاح Supabase غير مضبوطة في Render.');
+  }
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'apikey': SUPABASE_KEY,
+    'Authorization': `Bearer ${SUPABASE_KEY}`,
+    'Prefer': 'return=representation'
+  };
+
+  if (dbAction.action === 'read') {
+    const params = new URLSearchParams({
+      select: '*',
+      order: 'created_at.desc',
+      limit: '5'
+    });
+    if (dbAction.project_name) {
+      params.append('project_name', `eq.${dbAction.project_name}`);
+    }
+    if (dbAction.record_type) {
+      params.append('record_type', `eq.${dbAction.record_type}`);
+    }
+
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/project_records?${params.toString()}`, {
+      method: 'GET',
+      headers
+    });
+
+    if (!res.ok) {
+      const err = await res.text();
+      throw new Error(`Supabase READ error: ${err.slice(0, 120)}`);
+    }
+
+    return await res.json();
+  }
+
+  // الافتراضي: إنشاء سجل جديد (create)
+  const d = dbAction.data || {};
+  const row = {
+    project_name: dbAction.project_name || 'general',
+    record_type: dbAction.record_type || 'note',
+    customer_name: d.customer_name || null,
+    phone: d.phone || null,
+    wilaya: d.wilaya || null,
+    product_name: d.product_name || null,
+    quantity: Number(d.quantity) > 0 ? Number(d.quantity) : 1,
+    price: Number(d.price) >= 0 ? Number(d.price) : 0,
+    status: d.status || 'pending',
+    notes: d.notes || null
+  };
+
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/project_records`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(row)
+  });
+
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(`Supabase INSERT error: ${err.slice(0, 120)}`);
+  }
+
+  return await res.json();
+}
+
+// 5. استخراج JSON إذا كان الرد عملية قاعدة بيانات
+function tryParseDbAction(text) {
+  try {
+    const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+    if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
+      const parsed = JSON.parse(cleaned);
+      if (parsed && parsed.db_action) {
+        return parsed.db_action;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+// 6. إرسال الرد إلى تيليغرام
 async function sendTelegramMessage(chatId, text) {
   if (!TELEGRAM_TOKEN) return;
   await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
@@ -114,9 +226,8 @@ async function sendTelegramMessage(chatId, text) {
   });
 }
 
-// 5. مسار استقبال رسائل تيليغرام (Telegram Webhook)
+// 7. مسار استقبال رسائل تيليغرام
 app.post('/telegram', async (req, res) => {
-  // نرد بـ 200 فوراً لتيليغرام حتى لا يعيد إرسال الرسالة عند بطء الذكاء الاصطناعي
   res.sendStatus(200);
 
   const message = req.body?.message;
@@ -125,25 +236,51 @@ app.post('/telegram', async (req, res) => {
   const chatId = String(message.chat.id);
   const userText = message.text;
 
-  // حماية اختيارية: الرد على حسابك فقط إذا ضبطت TELEGRAM_CHAT_ID
   if (ALLOWED_CHAT_ID && chatId !== String(ALLOWED_CHAT_ID)) {
     return;
   }
 
   try {
     const result = await askSupervisor(userText);
-    await sendTelegramMessage(chatId, `${result.reply}\n\n⚡ [${result.provider}]`);
+    const dbAction = tryParseDbAction(result.reply);
+
+    if (dbAction) {
+      const dbResult = await executeSupabaseAction(dbAction);
+      if (dbAction.action === 'read') {
+        const list = Array.isArray(dbResult) && dbResult.length
+          ? dbResult
+              .map(
+                (r, idx) =>
+                  `${idx + 1}. [${r.project_name} | ${r.record_type}] ${r.product_name || r.notes || ''} ${
+                    r.price ? `- ${r.price}` : ''
+                  } (${r.status || ''})`
+              )
+              .join('\n')
+          : 'لا توجد سجلات مطابقة.';
+        await sendTelegramMessage(chatId, `📋 آخر السجلات:\n${list}\n\n⚡ [${result.provider} ➔ Supabase]`);
+      } else {
+        const saved = Array.isArray(dbResult) ? dbResult[0] : dbResult;
+        const summary = dbAction.reply_summary || 'تم حفظ السجل في قاعدة البيانات بنجاح.';
+        await sendTelegramMessage(
+          chatId,
+          `✅ ${summary}\n🆔 المعرف: ${saved?.id || 'تم'}\n\n⚡ [${result.provider} ➔ Supabase]`
+        );
+      }
+    } else {
+      await sendTelegramMessage(chatId, `${result.reply}\n\n⚡ [${result.provider}]`);
+    }
   } catch (err) {
     await sendTelegramMessage(chatId, `⚠️ حدث خطأ أثناء المعالجة:\n${err.message}`);
   }
 });
 
-// 6. مسار الفحص الصحي لـ Render
+// 8. مسار الفحص الصحي
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
     agent: 'OpenClaw Supervisor',
     telegram_ready: Boolean(TELEGRAM_TOKEN),
+    supabase_ready: Boolean(SUPABASE_URL && SUPABASE_KEY),
     providers: LLM_PROVIDERS.filter(p => Boolean(p.key)).map(p => p.name)
   });
 });
