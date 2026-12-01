@@ -9,12 +9,7 @@ app.use(express.json({ limit: '1mb' }));
 const PORT = process.env.PORT || 3000;
 const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_TOKEN;
 const ALLOWED_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
-
-const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/+$/, '');
-const SUPABASE_KEY =
-  process.env.SUPABASE_SERVICE_ROLE_KEY ||
-  process.env.SUPABASE_KEY ||
-  process.env.SUPABASE_ANON_KEY;
+const N8N_WEBHOOK_URL = process.env.N8N_WEBHOOK_URL;
 
 // 1. قراءة ملف skills.md
 let skillsContent = '';
@@ -32,30 +27,27 @@ const SYSTEM_PROMPT = `
 أسلوبك: عملي، دقيق، ومباشر باللغة العربية.
 ${skillsContent}
 
-## قاعدة حفظ واسترجاع البيانات في Supabase (مهم جداً):
-إذا طلب المستخدم حفظ، تسجيل، إضافة، أو البحث/الاستعلام عن سجلات (طلبات، منتجات، حملات، مصاريف، ملاحظات):
-أرجع كائن JSON فقط بدون أي نص قبله أو بعده بهذا الشكل:
+## قاعدة التفويض البرمجي إلى n8n / Supabase (مهم جداً):
+إذا طلب المستخدم حفظ، تسجيل، إضافة، تحديث، أو البحث عن سجل بيانات (طلبية، منتج، حملة إعلانية، مصروف، أو ملاحظة) وكانت البيانات الأساسية واضحة:
+لا تكتفِ بالرد النصي، بل أرجع كائن JSON فقط بهذا الشكل الدقيق بدون أي نص قبله أو بعده:
 {
-  "db_action": {
-    "action": "create",
-    "project_name": "اسم المشروع أو المتجر",
-    "record_type": "order",
-    "data": {
-      "customer_name": "",
-      "phone": "",
-      "wilaya": "",
-      "product_name": "",
-      "quantity": 1,
-      "price": 0,
-      "status": "pending",
-      "notes": ""
-    },
-    "reply_summary": "رسالة تأكيد أو ملخص مختصر للمستخدم"
-  }
+  "delegate_to_n8n": true,
+  "action": "create",
+  "project_name": "اسم المشروع أو المتجر",
+  "record_type": "order",
+  "data": {
+    "customer_name": "",
+    "phone": "",
+    "wilaya": "",
+    "product_name": "",
+    "quantity": 1,
+    "price": 0,
+    "status": "pending",
+    "notes": ""
+  },
+  "reply_summary": "رسالة تأكيد قصيرة للمستخدم"
 }
-ملاحظة:
-- إذا كان الطلب استعلاماً أو بحثاً أو عرض آخر السجلات، اجعل "action": "read".
-- أما إذا كان سؤالاً عادياً أو تحليلاً أو كتابة إعلان، فأجب نصياً بشكل طبيعي.
+أما إذا كانت رسالة عادية أو تحليلاً أو سؤالا، فأجب نصياً بشكل طبيعي.
 `.trim();
 
 // 2. قائمة مزودي الذكاء الاصطناعي المجانيين
@@ -131,82 +123,43 @@ async function askSupervisor(userMessage) {
   throw new Error(`فشلت جميع النماذج: ${errors.join(' | ')}`);
 }
 
-// 4. تنفيذ العملية مباشرة على جدول project_records في Supabase
-async function executeSupabaseAction(dbAction) {
-  if (!SUPABASE_URL || !SUPABASE_KEY) {
-    throw new Error('متغيرات SUPABASE_URL أو مفتاح Supabase غير مضبوطة في Render.');
+// 4. إرسال البيانات إلى n8n Webhook
+async function forwardToN8n(payload) {
+  if (!N8N_WEBHOOK_URL) {
+    throw new Error('متغير N8N_WEBHOOK_URL غير مضبوط في Render.');
   }
 
-  const headers = {
-    'Content-Type': 'application/json',
-    'apikey': SUPABASE_KEY,
-    'Authorization': `Bearer ${SUPABASE_KEY}`,
-    'Prefer': 'return=representation'
-  };
-
-  if (dbAction.action === 'read') {
-    const params = new URLSearchParams({
-      select: '*',
-      order: 'created_at.desc',
-      limit: '5'
-    });
-    if (dbAction.project_name) {
-      params.append('project_name', `eq.${dbAction.project_name}`);
-    }
-    if (dbAction.record_type) {
-      params.append('record_type', `eq.${dbAction.record_type}`);
-    }
-
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/project_records?${params.toString()}`, {
-      method: 'GET',
-      headers
-    });
-
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`Supabase READ error: ${err.slice(0, 120)}`);
-    }
-
-    return await res.json();
-  }
-
-  // الافتراضي: إنشاء سجل جديد (create)
-  const d = dbAction.data || {};
-  const row = {
-    project_name: dbAction.project_name || 'general',
-    record_type: dbAction.record_type || 'note',
-    customer_name: d.customer_name || null,
-    phone: d.phone || null,
-    wilaya: d.wilaya || null,
-    product_name: d.product_name || null,
-    quantity: Number(d.quantity) > 0 ? Number(d.quantity) : 1,
-    price: Number(d.price) >= 0 ? Number(d.price) : 0,
-    status: d.status || 'pending',
-    notes: d.notes || null
-  };
-
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/project_records`, {
+  const response = await fetch(N8N_WEBHOOK_URL, {
     method: 'POST',
-    headers,
-    body: JSON.stringify(row)
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      source: 'openclaw_supervisor',
+      timestamp: new Date().toISOString(),
+      ...payload
+    })
   });
 
-  if (!res.ok) {
-    const err = await res.text();
-    throw new Error(`Supabase INSERT error: ${err.slice(0, 120)}`);
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`n8n HTTP ${response.status}: ${errText.slice(0, 100)}`);
   }
 
-  return await res.json();
+  const text = await response.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { status: 'sent', raw: text };
+  }
 }
 
-// 5. استخراج JSON إذا كان الرد عملية قاعدة بيانات
-function tryParseDbAction(text) {
+// 5. استخراج JSON إذا قرر الوكيل التفويض لـ n8n
+function tryParseDelegation(text) {
   try {
     const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
     if (cleaned.startsWith('{') && cleaned.endsWith('}')) {
       const parsed = JSON.parse(cleaned);
-      if (parsed && parsed.db_action) {
-        return parsed.db_action;
+      if (parsed && parsed.delegate_to_n8n === true) {
+        return parsed;
       }
     }
   } catch (_) {}
@@ -242,30 +195,13 @@ app.post('/telegram', async (req, res) => {
 
   try {
     const result = await askSupervisor(userText);
-    const dbAction = tryParseDbAction(result.reply);
+    const delegation = tryParseDelegation(result.reply);
 
-    if (dbAction) {
-      const dbResult = await executeSupabaseAction(dbAction);
-      if (dbAction.action === 'read') {
-        const list = Array.isArray(dbResult) && dbResult.length
-          ? dbResult
-              .map(
-                (r, idx) =>
-                  `${idx + 1}. [${r.project_name} | ${r.record_type}] ${r.product_name || r.notes || ''} ${
-                    r.price ? `- ${r.price}` : ''
-                  } (${r.status || ''})`
-              )
-              .join('\n')
-          : 'لا توجد سجلات مطابقة.';
-        await sendTelegramMessage(chatId, `📋 آخر السجلات:\n${list}\n\n⚡ [${result.provider} ➔ Supabase]`);
-      } else {
-        const saved = Array.isArray(dbResult) ? dbResult[0] : dbResult;
-        const summary = dbAction.reply_summary || 'تم حفظ السجل في قاعدة البيانات بنجاح.';
-        await sendTelegramMessage(
-          chatId,
-          `✅ ${summary}\n🆔 المعرف: ${saved?.id || 'تم'}\n\n⚡ [${result.provider} ➔ Supabase]`
-        );
-      }
+    if (delegation) {
+      const n8nResult = await forwardToN8n(delegation);
+      const summary = delegation.reply_summary || 'تم تنفيذ العملية وإرسال البيانات إلى n8n بنجاح.';
+      const extra = n8nResult?.message ? `\n📌 رد n8n: ${n8nResult.message}` : '';
+      await sendTelegramMessage(chatId, `✅ ${summary}${extra}\n\n⚡ [${result.provider} ➔ n8n]`);
     } else {
       await sendTelegramMessage(chatId, `${result.reply}\n\n⚡ [${result.provider}]`);
     }
@@ -280,7 +216,7 @@ app.get('/', (req, res) => {
     status: 'online',
     agent: 'OpenClaw Supervisor',
     telegram_ready: Boolean(TELEGRAM_TOKEN),
-    supabase_ready: Boolean(SUPABASE_URL && SUPABASE_KEY),
+    n8n_ready: Boolean(N8N_WEBHOOK_URL),
     providers: LLM_PROVIDERS.filter(p => Boolean(p.key)).map(p => p.name)
   });
 });
