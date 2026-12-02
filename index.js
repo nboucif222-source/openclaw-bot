@@ -7,8 +7,8 @@ const app = express();
 app.use(express.json({ limit: '1mb' }));
 
 const PORT = process.env.PORT || 3000;
-const TELEGRAM_TOKEN = process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_TOKEN;
-const ALLOWED_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
+const TELEGRAM_TOKEN = (process.env.TELEGRAM_BOT_TOKEN || process.env.TELEGRAM_TOKEN || '').trim();
+const ALLOWED_CHAT_ID = (process.env.TELEGRAM_CHAT_ID || '').trim();
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
 const SUPABASE_KEY = (
@@ -17,6 +17,10 @@ const SUPABASE_KEY = (
   process.env.SUPABASE_ANON_KEY ||
   ''
 ).trim();
+
+const GOOGLE_API_KEY = (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim();
+const GROQ_API_KEY = (process.env.GROQ_API_KEY || '').trim();
+const OPENROUTER_API_KEY = (process.env.OPENROUTER_API_KEY || '').trim();
 
 // 1. قراءة ملف skills.md
 let skillsContent = '';
@@ -60,80 +64,150 @@ ${skillsContent}
 - أما إذا كان سؤالاً عادياً أو تحليلاً أو كتابة إعلان، فأجب نصياً بشكل طبيعي.
 `.trim();
 
-// 2. قائمة مزودي الذكاء الاصطناعي المجانيين (مع إمكانية التخصيص من متغيرات البيئة)
-const LLM_PROVIDERS = [
-  {
-    name: 'OpenRouter',
-    url: 'https://openrouter.ai/api/v1/chat/completions',
-    key: (process.env.OPENROUTER_API_KEY || '').trim(),
-    model: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim()
-  },
-  {
-    name: 'Google Gemini',
-    url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-    key: (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim(),
-    model: (process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim()
-  },
-  {
-    name: 'Groq',
-    url: 'https://api.groq.com/openai/v1/chat/completions',
-    key: (process.env.GROQ_API_KEY || '').trim(),
-    model: (process.env.GROQ_MODEL || 'llama-3.1-8b-instant').trim()
+// 2. جلب النماذج المتاحة تلقائياً من Google Gemini و Groq
+async function getAvailableGeminiModels() {
+  if (!GOOGLE_API_KEY) return [];
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models?key=${GOOGLE_API_KEY}`);
+    if (!res.ok) return ['gemini-2.5-flash-lite', 'gemini-flash-latest'];
+    const data = await res.json();
+    const models = (data.models || [])
+      .filter(m => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+      .map(m => m.name.replace(/^models\//, ''))
+      .filter(name => name.includes('gemini') && !name.includes('embedding') && !name.includes('vision'));
+    return models.length ? models.slice(0, 4) : ['gemini-2.5-flash-lite', 'gemini-flash-latest'];
+  } catch {
+    return ['gemini-2.5-flash-lite', 'gemini-flash-latest'];
   }
-];
+}
 
-// 3. محرك التفكير مع التبديل التلقائي
+async function getAvailableGroqModels() {
+  if (!GROQ_API_KEY) return [];
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { 'Authorization': `Bearer ${GROQ_API_KEY}` }
+    });
+    if (!res.ok) return ['llama3-8b-8192', 'mixtral-8x7b-32768'];
+    const data = await res.json();
+    const models = (data.data || [])
+      .map(m => m.id)
+      .filter(id => !id.includes('whisper') && !id.includes('guard') && !id.includes('tts'));
+    return models.length ? models.slice(0, 4) : ['llama3-8b-8192'];
+  } catch {
+    return ['llama3-8b-8192'];
+  }
+}
+
+// 3. استدعاء متوافق مع OpenAI
+async function callOpenAICompatible(providerName, url, apiKey, model, userMessage) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 25000);
+
+  try {
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: 'system', content: SYSTEM_PROMPT },
+          { role: 'user', content: userMessage }
+        ],
+        temperature: 0.2,
+        max_tokens: 1024
+      }),
+      signal: controller.signal
+    });
+
+    clearTimeout(timeout);
+
+    if (!response.ok) {
+      const errText = await response.text();
+      throw new Error(`${providerName} (${model}) HTTP ${response.status}: ${errText.slice(0, 120)}`);
+    }
+
+    const data = await response.json();
+    const reply = data?.choices?.[0]?.message?.content;
+    if (!reply) throw new Error(`${providerName} (${model}): رد فارغ`);
+
+    return { provider: `${providerName} (${model})`, reply: reply.trim() };
+  } catch (err) {
+    clearTimeout(timeout);
+    throw err;
+  }
+}
+
+// 4. محرك التفكير مع التبديل التلقائي
 async function askSupervisor(userMessage) {
   const errors = [];
 
-  for (const provider of LLM_PROVIDERS) {
-    if (!provider.key) continue;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 25000);
-
-    try {
-      const response = await fetch(provider.url, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${provider.key}`
-        },
-        body: JSON.stringify({
-          model: provider.model,
-          messages: [
-            { role: 'system', content: SYSTEM_PROMPT },
-            { role: 'user', content: userMessage }
-          ],
-          temperature: 0.2,
-          max_tokens: 1024
-        }),
-        signal: controller.signal
-      });
-
-      clearTimeout(timeout);
-
-      if (!response.ok) {
-        const errText = await response.text();
-        throw new Error(`HTTP ${response.status}: ${errText.slice(0, 120)}`);
+  // أولاً: OpenRouter
+  if (OPENROUTER_API_KEY) {
+    const orModels = [process.env.OPENROUTER_MODEL, 'openrouter/free'].filter(Boolean);
+    for (const model of orModels) {
+      try {
+        return await callOpenAICompatible(
+          'OpenRouter',
+          'https://openrouter.ai/api/v1/chat/completions',
+          OPENROUTER_API_KEY,
+          model.trim(),
+          userMessage
+        );
+      } catch (e) {
+        errors.push(e.message);
       }
-
-      const data = await response.json();
-      const reply = data?.choices?.[0]?.message?.content;
-
-      if (reply) {
-        return { provider: provider.name, reply: reply.trim() };
-      }
-    } catch (error) {
-      clearTimeout(timeout);
-      errors.push(`${provider.name}: ${error.message}`);
     }
   }
 
-  throw new Error(`فشلت جميع النماذج: ${errors.join(' | ')}`);
+  // ثانياً: Google Gemini (اكتشاف النماذج المتاحة في حسابك تلقائياً)
+  if (GOOGLE_API_KEY) {
+    const geminiModels = process.env.GEMINI_MODEL
+      ? [process.env.GEMINI_MODEL.trim()]
+      : await getAvailableGeminiModels();
+
+    for (const model of geminiModels) {
+      try {
+        return await callOpenAICompatible(
+          'Google Gemini',
+          'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+          GOOGLE_API_KEY,
+          model,
+          userMessage
+        );
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+  }
+
+  // ثالثاً: Groq (اكتشاف النماذج المتاحة في حسابك تلقائياً)
+  if (GROQ_API_KEY) {
+    const groqModels = process.env.GROQ_MODEL
+      ? [process.env.GROQ_MODEL.trim()]
+      : await getAvailableGroqModels();
+
+    for (const model of groqModels) {
+      try {
+        return await callOpenAICompatible(
+          'Groq',
+          'https://api.groq.com/openai/v1/chat/completions',
+          GROQ_API_KEY,
+          model,
+          userMessage
+        );
+      } catch (e) {
+        errors.push(e.message);
+      }
+    }
+  }
+
+  throw new Error(`فشلت جميع النماذج:\n${errors.join('\n')}`);
 }
 
-// 4. تنفيذ العملية مباشرة على جدول project_records في Supabase
+// 5. تنفيذ العملية مباشرة على جدول project_records في Supabase
 async function executeSupabaseAction(dbAction) {
   if (!SUPABASE_URL || !SUPABASE_KEY) {
     throw new Error('متغيرات SUPABASE_URL أو مفتاح Supabase غير مضبوطة في Render.');
@@ -200,7 +274,7 @@ async function executeSupabaseAction(dbAction) {
   return await res.json();
 }
 
-// 5. استخراج JSON إذا كان الرد عملية قاعدة بيانات
+// 6. استخراج JSON إذا كان الرد عملية قاعدة بيانات
 function tryParseDbAction(text) {
   try {
     const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
@@ -217,7 +291,7 @@ function tryParseDbAction(text) {
   return null;
 }
 
-// 6. إرسال الرد إلى تيليغرام
+// 7. إرسال الرد إلى تيليغرام
 async function sendTelegramMessage(chatId, text) {
   if (!TELEGRAM_TOKEN) return;
   const resp = await fetch(`https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage`, {
@@ -234,7 +308,7 @@ async function sendTelegramMessage(chatId, text) {
   }
 }
 
-// 7. مسار استقبال رسائل تيليغرام
+// 8. مسار استقبال رسائل تيليغرام
 app.post('/telegram', async (req, res) => {
   res.sendStatus(200);
 
@@ -244,7 +318,7 @@ app.post('/telegram', async (req, res) => {
   const chatId = String(message.chat.id);
   const userText = message.text;
 
-  if (ALLOWED_CHAT_ID && chatId !== String(ALLOWED_CHAT_ID).trim()) {
+  if (ALLOWED_CHAT_ID && chatId !== ALLOWED_CHAT_ID) {
     console.warn(`Unauthorized chat attempt from ${chatId}`);
     return;
   }
@@ -284,14 +358,18 @@ app.post('/telegram', async (req, res) => {
   }
 });
 
-// 8. مسار الفحص الصحي
+// 9. مسار الفحص الصحي
 app.get('/', (req, res) => {
   res.status(200).json({
     status: 'online',
     agent: 'OpenClaw Supervisor',
     telegram_ready: Boolean(TELEGRAM_TOKEN),
     supabase_ready: Boolean(SUPABASE_URL && SUPABASE_KEY),
-    providers: LLM_PROVIDERS.filter(p => Boolean(p.key)).map(p => p.name)
+    providers: [
+      OPENROUTER_API_KEY ? 'OpenRouter' : null,
+      GOOGLE_API_KEY ? 'Google Gemini' : null,
+      GROQ_API_KEY ? 'Groq' : null
+    ].filter(Boolean)
   });
 });
 
