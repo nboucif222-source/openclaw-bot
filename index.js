@@ -60,7 +60,7 @@ ${skillsContent}
   }
 }
 ملاحظة:
-- إذا كان الطلب استعلاماً أو بحثاً أو عرض آخر السجلات، اجعل "action": "read".
+- إذا كان الطلب استعلاماً أو بحثاً أو عرض آخر السجلات، اجعل "action": "read" واجعل "project_name": "all" و "record_type": "all" إلا إذا حدد المستخدم اسم مشروع بعينه.
 - أما إذا كان سؤالاً عادياً أو تحليلاً أو كتابة إعلان، فأجب نصياً بشكل طبيعي.
 `.trim();
 
@@ -144,7 +144,6 @@ async function callOpenAICompatible(providerName, url, apiKey, model, userMessag
 async function askSupervisor(userMessage) {
   const errors = [];
 
-  // أولاً: OpenRouter
   if (OPENROUTER_API_KEY) {
     const orModels = [process.env.OPENROUTER_MODEL, 'openrouter/free'].filter(Boolean);
     for (const model of orModels) {
@@ -162,7 +161,6 @@ async function askSupervisor(userMessage) {
     }
   }
 
-  // ثانياً: Google Gemini (اكتشاف النماذج المتاحة في حسابك تلقائياً)
   if (GOOGLE_API_KEY) {
     const geminiModels = process.env.GEMINI_MODEL
       ? [process.env.GEMINI_MODEL.trim()]
@@ -183,7 +181,6 @@ async function askSupervisor(userMessage) {
     }
   }
 
-  // ثالثاً: Groq (اكتشاف النماذج المتاحة في حسابك تلقائياً)
   if (GROQ_API_KEY) {
     const groqModels = process.env.GROQ_MODEL
       ? [process.env.GROQ_MODEL.trim()]
@@ -223,14 +220,10 @@ async function executeSupabaseAction(dbAction) {
   if (dbAction.action === 'read') {
     const params = new URLSearchParams({
       select: '*',
-      order: 'created_at.desc',
       limit: '5'
     });
-    if (dbAction.project_name && dbAction.project_name !== 'all') {
-      params.append('project_name', `eq.${dbAction.project_name}`);
-    }
-    if (dbAction.record_type && dbAction.record_type !== 'all') {
-      params.append('record_type', `eq.${dbAction.record_type}`);
+    if (dbAction.project_name && !['all', 'general', ''].includes(String(dbAction.project_name).toLowerCase())) {
+      params.append('project_name', `ilike.*${dbAction.project_name}*`);
     }
 
     const res = await fetch(`${SUPABASE_URL}/rest/v1/project_records?${params.toString()}`, {
@@ -332,12 +325,18 @@ app.post('/telegram', async (req, res) => {
       if (dbAction.action === 'read') {
         const list = Array.isArray(dbResult) && dbResult.length
           ? dbResult
-              .map(
-                (r, idx) =>
-                  `${idx + 1}. [${r.project_name} | ${r.record_type}] ${r.product_name || r.notes || ''} ${
-                    r.price ? `- ${r.price}` : ''
-                  } (${r.status || ''})`
-              )
+              .map((r, idx) => {
+                const details = [
+                  r.customer_name ? `الزبون: ${r.customer_name}` : null,
+                  r.product_name ? `المنتج: ${r.product_name}` : null,
+                  r.wilaya ? `الولاية: ${r.wilaya}` : null,
+                  r.price ? `السعر: ${r.price}` : null,
+                  r.notes ? `ملاحظة: ${r.notes}` : null
+                ]
+                  .filter(Boolean)
+                  .join(' | ');
+                return `${idx + 1}. [${r.project_name || 'عام'}] ${details || 'سجل محفوظ'}`;
+              })
               .join('\n')
           : 'لا توجد سجلات مطابقة.';
         await sendTelegramMessage(chatId, `📋 آخر السجلات:\n${list}\n\n⚡ [${result.provider} ➔ Supabase]`);
