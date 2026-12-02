@@ -60,25 +60,25 @@ ${skillsContent}
 - أما إذا كان سؤالاً عادياً أو تحليلاً أو كتابة إعلان، فأجب نصياً بشكل طبيعي.
 `.trim();
 
-// 2. قائمة مزودي الذكاء الاصطناعي المجانيين
+// 2. قائمة مزودي الذكاء الاصطناعي المجانيين (مع إمكانية التخصيص من متغيرات البيئة)
 const LLM_PROVIDERS = [
+  {
+    name: 'OpenRouter',
+    url: 'https://openrouter.ai/api/v1/chat/completions',
+    key: (process.env.OPENROUTER_API_KEY || '').trim(),
+    model: (process.env.OPENROUTER_MODEL || 'openrouter/free').trim()
+  },
   {
     name: 'Google Gemini',
     url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     key: (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || '').trim(),
-    model: 'gemini-2.5-flash'
+    model: (process.env.GEMINI_MODEL || 'gemini-2.0-flash').trim()
   },
   {
     name: 'Groq',
     url: 'https://api.groq.com/openai/v1/chat/completions',
     key: (process.env.GROQ_API_KEY || '').trim(),
-    model: 'llama-3.3-70b-versatile'
-  },
-  {
-    name: 'OpenRouter',
-    url: 'https://openrouter.ai/api/v1/chat/completions',
-    key: (process.env.OPENROUTER_API_KEY || '').trim(),
-    model: 'openrouter/free'
+    model: (process.env.GROQ_MODEL || 'llama-3.1-8b-instant').trim()
   }
 ];
 
